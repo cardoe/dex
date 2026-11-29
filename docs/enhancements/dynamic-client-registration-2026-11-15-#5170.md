@@ -44,6 +44,9 @@ gRPC API keep their current behavior.
 - [#448] and [#4930] ask for wildcard or regular-expression redirect
   URIs. Dynamic registration solves the same problem without loosening
   redirect URI matching.
+- [#4836] concerns loopback redirect URIs with a changing port, which
+  [RFC 8252] section 7.3 requires the server to accept. This DEP applies
+  that rule to dynamically registered public clients.
 - [RFC 7592] (registration management) and [OpenID Connect Dynamic
   Client Registration 1.0] are related specifications. This DEP follows
   the OIDC document where it constrains the relationship between
@@ -55,6 +58,8 @@ gRPC API keep their current behavior.
 [#186]: https://github.com/dexidp/dex/issues/186
 [#448]: https://github.com/dexidp/dex/issues/448
 [#4930]: https://github.com/dexidp/dex/pull/4930
+[#4836]: https://github.com/dexidp/dex/issues/4836
+[RFC 8252]: https://datatracker.ietf.org/doc/html/rfc8252
 [RFC 7592]: https://datatracker.ietf.org/doc/html/rfc7592
 [OpenID Connect Dynamic Client Registration 1.0]: https://openid.net/specs/openid-connect-registration-1_0.html
 
@@ -103,6 +108,11 @@ The goals of this DEP are:
 - Non-interactive grants for dynamically registered clients: password,
   client credentials, token exchange and device code.
 - Rate limiting and caps on the number of registered clients.
+- MCP clients. The MCP authorization specification gives a client no
+  way to obtain or present an initial access token, so MCP clients
+  cannot use this endpoint, and the MCP 2026-07-28 specification
+  deprecates dynamic client registration in favor of Client ID Metadata
+  Documents. Support for those is listed under Future Improvements.
 
 ## Proposal
 
@@ -177,7 +187,7 @@ or wrong. A metadata field of the wrong JSON type is reported as
 
 | Field | Rule |
 |---|---|
-| `redirect_uris` | Required, at most 20, exact-match, no fragment or userinfo. Confidential clients: `https` only. Public clients: also `http` on loopback and private-use URI schemes, as `scheme:/path` or `scheme://host`. |
+| `redirect_uris` | Required, at most 20, exact-match except for the loopback port (see below), no fragment or userinfo. Confidential clients: `https` only. Public clients: also `http` on loopback and private-use URI schemes, as `scheme:/path` or `scheme://host`. |
 | `token_endpoint_auth_method` | `client_secret_basic` (default), `client_secret_post`, or `none` for a public client. |
 | `grant_types` | Subset of `authorization_code` (default), `refresh_token`, `implicit`, and only those the server has enabled. Must include `authorization_code` or `implicit`. |
 | `response_types` | Default `code`. Each entry is one value or a space-separated combination; every value in it must be a response type the server is configured with, and `token` cannot be used on its own. Must be consistent with `grant_types`: `code` needs `authorization_code`; `token` and `id_token` need `implicit`. |
@@ -188,13 +198,39 @@ or wrong. A metadata field of the wrong JSON type is reported as
 Unknown metadata is ignored, as RFC 7591 section 2 requires. The
 request body is limited to 64 KiB.
 
+#### Loopback redirect URIs
+
+A native application listening on loopback usually gets an ephemeral
+port from the operating system, so the port differs on every run.
+[RFC 8252] section 7.3 requires the authorization server to allow any
+port in the request for loopback IP redirect URIs. For a public
+dynamically registered client, a registered redirect URI whose host is
+the IP literal `127.0.0.1` or `[::1]` therefore matches a request that
+differs from it only in the port. Scheme, host, path and query must
+match exactly, and the registered URI may omit the port.
+
+`localhost` does not get this treatment. [RFC 8252] section 8.3 makes
+its use NOT RECOMMENDED, because the name can resolve to a non-loopback
+interface, so a `localhost` redirect URI is matched exactly, port
+included. Confidential clients cannot register `http` redirect URIs at
+all, so the rule does not apply to them.
+
+Without this rule, a native client would have to register again every
+time its port changed, and since registered clients do not expire,
+each run would leave another client behind.
+
 #### What a registered client can do
 
 A dynamically registered client behaves like a static client, except
 that Dex enforces what it registered:
 
-- An authorization request must use a registered redirect URI, a
+- An authorization request must use a registered redirect URI (with
+  any port for a loopback IP redirect URI of a public client), a
   registered response type, and only registered scopes.
+- An existing session is reused for a registered client only when the
+  client that owns the session names the registered client's ID in
+  `ssoSharedWith`. The `*` wildcard and `ssoSharedWithDefault: all`
+  never match a dynamically registered client.
 - A token request must use a registered grant type and the registered
   authentication method. A client registered for `client_secret_basic`
   cannot authenticate with `client_secret_post`, and vice versa. A
@@ -276,7 +312,7 @@ request is parsed before that check passes.
 
 | Where | Check |
 |---|---|
-| `/auth` | Redirect URI is registered (existing exact-match check). Requested scopes, response type, and the grant each response type implies are registered. Public clients must send an `S256` challenge. |
+| `/auth` | Redirect URI is registered (existing exact-match check, except that the port of a loopback IP redirect URI of a public client is ignored). An existing session is reused only if its client names this client ID explicitly in `ssoSharedWith`; `*` and `ssoSharedWithDefault: all` do not match. Requested scopes, response type, and the grant each response type implies are registered. Public clients must send an `S256` challenge. |
 | `/token` | The grant type is registered, checked after client authentication. Requested scopes are registered. The authentication method used matches the registered one. |
 | `/device/code` | The client registered the `device_code` grant. |
 | `/device/callback` | The client registered the `device_code` grant. This is where device flow tokens are minted, so the check does not rely on the earlier ones. |
@@ -317,8 +353,21 @@ or `code id_token` response type now lists `implicit` in
   trusted peers, and `audience:server:client_id:*` scopes are outside
   the registrable scope set, so they are rejected.
 - **Sessions and logout.** Post-logout redirect URIs, back-channel
-  logout and shared SSO cannot be registered. An operator can set the
-  fields the gRPC API supports.
+  logout and shared SSO cannot be registered, so a registered client
+  never shares its own sessions with other clients. An operator can set
+  the fields the gRPC API supports.
+- **Shared SSO towards a registered client.** A registered client can
+  also be the target of SSO sharing configured on another client. A
+  static client with `ssoSharedWith: ["*"]`, or a server with
+  `ssoSharedWithDefault: all`, would otherwise share its sessions with
+  every registered client. Together with `skipApprovalScreen`, a token
+  holder could then register a client with a redirect URI it controls
+  and send a signed-in user an `/auth` link for it: Dex would issue a
+  code to that redirect URI, and an ID token with the user's email and
+  groups, with no login form and no approval page. Wildcards therefore
+  never match a dynamically registered client. Sharing a session with
+  one requires naming its client ID in `ssoSharedWith`, which an
+  operator does deliberately, after registration.
 - **Refresh tokens.** Issued only when the client registered both the
   `refresh_token` grant and the `offline_access` scope.
 - **Client logo.** `logo_uri` is validated and stored, but Dex does not
@@ -335,8 +384,10 @@ or `code id_token` response type now lists `implicit` in
   token. Request size, URI lengths and list lengths are bounded.
 - **Leaked initial access token.** The holder can create clients but
   cannot read, change or delete anything, and can only create
-  interactive login clients for exact redirect URIs. A user still has
-  to authenticate with a connector before any token is issued. Rotating
+  interactive login clients for registered redirect URIs. Because
+  wildcard SSO sharing never covers a registered client, a user still
+  has to authenticate with a connector before a token is issued to a
+  client the holder created. Rotating
   the token stops further registrations, and the recorded token
   identifier finds the clients it created.
 - **Phishing through a self-registered client.** A token holder could
@@ -345,6 +396,13 @@ or `code id_token` response type now lists `implicit` in
   confidential clients are limited to `https` redirect URIs, and logos
   are not rendered. This mitigation is lost when `skipApprovalScreen`
   is set.
+- **Session reuse by a self-registered client.** If wildcard SSO
+  sharing applied to registered clients, a token holder could obtain
+  ID tokens for any user with an existing session, without that user
+  logging in or approving anything. Wildcards (`*` in `ssoSharedWith`,
+  `ssoSharedWithDefault: all`) do not match dynamically registered
+  clients, and the check is made at `/auth`, where the session is
+  reused.
 - **Unbounded growth.** Registered clients do not expire and there is
   no cap. A token holder can fill storage. The initial access token is
   the only control; deployments that need more should rate-limit
@@ -407,3 +465,6 @@ their own provisioning service against the gRPC API.
   registered clients, independent of `skipApprovalScreen`.
 - Per-registration defaults for `allowedConnectors` and `mfaChain`.
 - Device flow for dynamically registered clients.
+- Client ID Metadata Documents, which the MCP specification uses in
+  place of dynamic registration, so MCP clients can use Dex without an
+  initial access token.
